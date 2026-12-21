@@ -174,6 +174,14 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok", service: "NEIP API" });
 });
 
+app.get("/api/admin/check", requireAdmin, (req, res) => {
+  res.json({
+    authenticated: true,
+    message: "Administrator permissions verified.",
+    email: req.adminUser.email
+  });
+});
+
 // Get all Nigerian states and FCT
 app.get("/api/states", async (req, res) => {
   const { data, error } = await supabase
