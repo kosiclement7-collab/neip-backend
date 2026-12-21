@@ -17,6 +17,97 @@ if (!supabaseUrl || !supabaseKey) {
 
 const supabase = createClient(supabaseUrl, supabaseKey);
 
+// Administrator login
+app.post("/api/admin/login", async (req, res) => {
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    return res.status(400).json({
+      error: "Email and password are required."
+    });
+  }
+
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email,
+    password
+  });
+
+  if (error || !data.user) {
+    return res.status(401).json({
+      error: "Invalid login credentials."
+    });
+  }
+
+  const { data: roleData, error: roleError } = await supabase
+    .from("user_roles")
+    .select("role")
+    .eq("user_id", data.user.id)
+    .maybeSingle();
+
+  if (roleError || !roleData || roleData.role !== "admin") {
+    return res.status(403).json({
+      error: "Administrator access denied."
+    });
+  }
+
+  res.json({
+    message: "Administrator login successful.",
+    access_token: data.session.access_token,
+    user: {
+      id: data.user.id,
+      email: data.user.email,
+      role: roleData.role
+    }
+  });
+});
+
+// Verify administrator access
+app.get("/api/admin/verify", async (req, res) => {
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+
+  if (!token) {
+    return res.status(401).json({
+      error: "Authentication required."
+    });
+  }
+
+  const { data: userData, error: userError } =
+    await supabase.auth.getUser(token);
+
+  if (userError || !userData.user) {
+    return res.status(401).json({
+      error: "Invalid or expired session."
+    });
+  }
+
+  const userClient = createClient(supabaseUrl, supabaseKey, {
+    global: {
+      headers: {
+        Authorization: "Bearer " + token
+      }
+    }
+  });
+
+  const { data: roleData, error: roleError } = await userClient
+    .from("user_roles")
+    .select("role")
+    .eq("user_id", userData.user.id)
+    .maybeSingle();
+
+  if (roleError || !roleData || roleData.role !== "admin") {
+    return res.status(403).json({
+      error: "Administrator access denied."
+    });
+  }
+
+  res.json({
+    authenticated: true,
+    role: "admin",
+    email: userData.user.email
+  });
+});
+
+
 app.get("/", (req, res) => {
   res.json({
     name: "Nigeria Energy Intelligence Platform",
