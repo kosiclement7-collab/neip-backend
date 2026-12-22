@@ -415,10 +415,13 @@ app.post(
       // Insert new records only.
       // Existing records are not updated or deleted.
       // Supabase automatically generates the id column.
-      const { data, error } = await adminSupabase
-        .from("energy_indicators")
-        .insert(records)
-        .select("id");
+      
+const { data, error } = await adminSupabase
+  .from("energy_indicators")
+  .upsert(records, {
+    onConflict: "state_id,reporting_year"
+  })
+  .select("id");
 
       if (error) {
         console.error("CSV database insertion error:", error);
