@@ -1,3 +1,4 @@
+
 import express from "express";
 import cors from "cors";
 import multer from "multer";
@@ -75,7 +76,20 @@ const percentageColumns = [
   "clean_cooking_access_pct_synthetic"
 ];
 
-// Save upload history in Supabase.
+const nonNegativeColumns = [
+  "population_millions_synthetic",
+  "mini_grid_sites_synthetic",
+  "solar_public_facility_projects_synthetic",
+  "illustrative_average_tariff_ngn_kwh"
+];
+
+const wholeNumberColumns = [
+  "reporting_year",
+  "mini_grid_sites_synthetic",
+  "solar_public_facility_projects_synthetic"
+];
+
+// Save dataset upload history.
 async function saveUploadHistory({
   req,
   status,
@@ -83,32 +97,46 @@ async function saveUploadHistory({
   rowsProcessed = 0,
   errorMessage = null
 }) {
-  const result = await adminSupabase
-    .from("dataset_upload_history")
-    .insert({
-      dataset_name: "Energy Indicators",
-      source_name: req.body?.sourceName?.trim() || "Not provided",
-      reporting_period: req.body?.reportingPeriod?.trim() || null,
-      source_notes: req.body?.sourceNotes?.trim() || null,
-      file_name: req.file?.originalname || "Unknown file",
-      file_size_bytes: req.file?.size || 0,
-      rows_received: rowsReceived,
-      rows_processed: rowsProcessed,
-      status,
-      error_message: errorMessage,
-      uploaded_by: req.adminUser?.email || "Unknown administrator",
-      metadata: {
-        upload_method: "CSV",
-        conflict_resolution: "Upsert on state_id,reporting_year",
-        data_notice: "Synthetic demonstration data"
-      }
-    });
+  try {
+    const { data, error } = await adminSupabase
+      .from("dataset_upload_history")
+      .insert({
+        dataset_name: "Energy Indicators",
+        source_name:
+          req.body?.sourceName?.trim() || "Not provided",
+        reporting_period:
+          req.body?.reportingPeriod?.trim() || null,
+        source_notes:
+          req.body?.sourceNotes?.trim() || null,
+        file_name: req.file?.originalname || "Unknown file",
+        file_size_bytes: req.file?.size || 0,
+        rows_received: rowsReceived,
+        rows_processed: rowsProcessed,
+        status,
+        error_message: errorMessage,
+        uploaded_by:
+          req.adminUser?.email || "Unknown administrator",
+        metadata: {
+          upload_method: "CSV",
+          conflict_resolution:
+            "Upsert on state_id,reporting_year",
+          data_notice: "Synthetic demonstration data"
+        }
+      })
+      .select("id")
+      .single();
 
-  if (result.error) {
-    console.error("Upload history database error:", result.error);
+    if (error) {
+      console.error("Upload history database error:", error);
+      return { error };
+    }
+
+    return { data, error: null };
+
+  } catch (error) {
+    console.error("Upload history exception:", error);
+    return { error };
   }
-
-  return result;
 }
 
 // Administrator authorization.
@@ -166,51 +194,69 @@ async function requireAdmin(req, res, next) {
 
 // Administrator login.
 app.post("/api/admin/login", async (req, res) => {
-  const { email, password } = req.body;
+  try {
+    const { email, password } = req.body;
 
-  if (!email || !password) {
-    return res.status(400).json({
-      error: "Email and password are required."
-    });
-  }
-
-  const { data, error } = await supabase.auth.signInWithPassword({
-    email,
-    password
-  });
-
-  if (error || !data.user) {
-    return res.status(401).json({
-      error: "Invalid login credentials."
-    });
-  }
-
-  const { data: roleData, error: roleError } = await supabase
-    .from("user_roles")
-    .select("role")
-    .eq("user_id", data.user.id)
-    .maybeSingle();
-
-  if (roleError || !roleData || roleData.role !== "admin") {
-    return res.status(403).json({
-      error: "Administrator access denied."
-    });
-  }
-
-  res.json({
-    message: "Administrator login successful.",
-    access_token: data.session.access_token,
-    user: {
-      id: data.user.id,
-      email: data.user.email,
-      role: roleData.role
+    if (!email || !password) {
+      return res.status(400).json({
+        error: "Email and password are required."
+      });
     }
-  });
+
+    const { data, error } =
+      await supabase.auth.signInWithPassword({
+        email,
+        password
+      });
+
+    if (error || !data.user) {
+      return res.status(401).json({
+        error: "Invalid login credentials."
+      });
+    }
+
+    const { data: roleData, error: roleError } =
+      await supabase
+        .from("user_roles")
+        .select("role")
+        .eq("user_id", data.user.id)
+        .maybeSingle();
+
+    if (
+      roleError ||
+      !roleData ||
+      roleData.role !== "admin"
+    ) {
+      return res.status(403).json({
+        error: "Administrator access denied."
+      });
+    }
+
+    res.json({
+      message: "Administrator login successful.",
+      access_token: data.session.access_token,
+      user: {
+        id: data.user.id,
+        email: data.user.email,
+        role: roleData.role
+      }
+    });
+
+  } catch (error) {
+    console.error("Admin login error:", error);
+
+    res.status(500).json({
+      error: "Administrator login failed."
+    });
+  }
 });
 
 // Verify administrator access.
 app.get("/api/admin/verify", async (req, res) => {
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+  const token = req.headers.authorization?.replace(
+    /^Bearer\s+/i,
+    ""
+  );
 
   if (!token) {
     return res.status(401).json({
@@ -219,7 +265,7 @@ app.get("/api/admin/verify", async (req, res) => {
   }
 
   const { data: userData, error: userError } =
-    await supabase.auth.getUser(token);
+    await adminSupabase.auth.getUser(token);
 
   if (userError || !userData.user) {
     return res.status(401).json({
@@ -227,21 +273,18 @@ app.get("/api/admin/verify", async (req, res) => {
     });
   }
 
-  const userClient = createClient(supabaseUrl, supabaseKey, {
-    global: {
-      headers: {
-        Authorization: "Bearer " + token
-      }
-    }
-  });
+  const { data: roleData, error: roleError } =
+    await adminSupabase
+      .from("user_roles")
+      .select("role")
+      .eq("user_id", userData.user.id)
+      .maybeSingle();
 
-  const { data: roleData, error: roleError } = await userClient
-    .from("user_roles")
-    .select("role")
-    .eq("user_id", userData.user.id)
-    .maybeSingle();
-
-  if (roleError || !roleData || roleData.role !== "admin") {
+  if (
+    roleError ||
+    !roleData ||
+    roleData.role !== "admin"
+  ) {
     return res.status(403).json({
       error: "Administrator access denied."
     });
@@ -263,41 +306,45 @@ app.get("/api/admin/check", requireAdmin, (req, res) => {
   });
 });
 
-// NEW: Retrieve upload history.
-app.get("/api/admin/upload-history", requireAdmin, async (req, res) => {
-  try {
-    const limit = Math.min(
-      Math.max(Number(req.query.limit) || 50, 1),
-      200
-    );
+// Retrieve upload history.
+app.get(
+  "/api/admin/upload-history",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const limit = Math.min(
+        Math.max(Number(req.query.limit) || 50, 1),
+        200
+      );
 
-    const { data, error } = await adminSupabase
-      .from("dataset_upload_history")
-      .select("*")
-      .order("uploaded_at", { ascending: false })
-      .limit(limit);
+      const { data, error } = await adminSupabase
+        .from("dataset_upload_history")
+        .select("*")
+        .order("uploaded_at", { ascending: false })
+        .limit(limit);
 
-    if (error) {
-      console.error("Upload history retrieval error:", error);
+      if (error) {
+        console.error("Upload history retrieval error:", error);
 
-      return res.status(500).json({
-        error: "Could not retrieve upload history."
+        return res.status(500).json({
+          error: "Could not retrieve upload history."
+        });
+      }
+
+      res.json({
+        count: data.length,
+        data
+      });
+
+    } catch (error) {
+      console.error("Upload history error:", error);
+
+      res.status(500).json({
+        error: "Unexpected error retrieving upload history."
       });
     }
-
-    res.json({
-      count: data.length,
-      data
-    });
-
-  } catch (error) {
-    console.error("Upload history error:", error);
-
-    res.status(500).json({
-      error: "Unexpected error retrieving upload history."
-    });
   }
-});
+);
 
 // CSV upload.
 app.post(
@@ -306,6 +353,26 @@ app.post(
   upload.single("file"),
   async (req, res) => {
     let rowsReceived = 0;
+    let historyRecorded = false;
+
+    async function rejectUpload(message, statusCode = 400) {
+      if (req.file && !historyRecorded) {
+        const history = await saveUploadHistory({
+          req,
+          status: "failed",
+          rowsReceived,
+          rowsProcessed: 0,
+          errorMessage: message
+        });
+
+        historyRecorded = !history.error;
+      }
+
+      return res.status(statusCode).json({
+        error: message,
+        historyRecorded
+      });
+    }
 
     try {
       if (!req.file) {
@@ -315,11 +382,19 @@ app.post(
       }
 
       const sourceName = req.body.sourceName?.trim();
+      const reportingPeriod =
+        req.body.reportingPeriod?.trim();
 
       if (!sourceName) {
-        return res.status(400).json({
-          error: "Please provide the dataset source name."
-        });
+        return rejectUpload(
+          "Please provide the dataset source name."
+        );
+      }
+
+      if (!reportingPeriod) {
+        return rejectUpload(
+          "Please provide the dataset reporting period."
+        );
       }
 
       let rows;
@@ -332,15 +407,15 @@ app.post(
           relax_column_count: false
         });
       } catch (error) {
-        return res.status(400).json({
-          error: "Could not read CSV file: " + error.message
-        });
+        return rejectUpload(
+          "Could not read CSV file: " + error.message
+        );
       }
 
       if (rows.length < 2) {
-        return res.status(400).json({
-          error: "CSV must contain a header and at least one data row."
-        });
+        return rejectUpload(
+          "CSV must contain a header and at least one data row."
+        );
       }
 
       const headers = rows[0].map(value =>
@@ -348,9 +423,9 @@ app.post(
       );
 
       if (new Set(headers).size !== headers.length) {
-        return res.status(400).json({
-          error: "CSV contains duplicate column headings."
-        });
+        return rejectUpload(
+          "CSV contains duplicate column headings."
+        );
       }
 
       const missingColumns = indicatorColumns.filter(
@@ -362,12 +437,12 @@ app.post(
       );
 
       if (missingColumns.length || unexpectedColumns.length) {
-        return res.status(400).json({
-          error: "CSV column headings do not match the database.",
-          missingColumns,
-          unexpectedColumns,
-          expectedColumns: indicatorColumns
-        });
+        const message =
+          "CSV column headings do not match the database. " +
+          "Missing: " + missingColumns.join(", ") +
+          ". Unexpected: " + unexpectedColumns.join(", ");
+
+        return rejectUpload(message);
       }
 
       const columnIndexes = Object.fromEntries(
@@ -378,9 +453,9 @@ app.post(
       rowsReceived = dataRows.length;
 
       if (dataRows.length > 5000) {
-        return res.status(400).json({
-          error: "Maximum upload size is 5,000 data rows per file."
-        });
+        return rejectUpload(
+          "Maximum upload size is 5,000 data rows per file."
+        );
       }
 
       const records = [];
@@ -390,9 +465,9 @@ app.post(
         const lineNumber = i + 2;
 
         if (csvRow.length !== headers.length) {
-          return res.status(400).json({
-            error: `CSV row ${lineNumber} has an incorrect number of fields.`
-          });
+          return rejectUpload(
+            `CSV row ${lineNumber} has an incorrect number of fields.`
+          );
         }
 
         const record = {};
@@ -403,21 +478,24 @@ app.post(
           ).trim();
 
           if (
-            ["state_id", "dataset_id", "reporting_year", "data_status"]
-              .includes(column) &&
+            [
+              "state_id",
+              "dataset_id",
+              "reporting_year",
+              "data_status"
+            ].includes(column) &&
             !rawValue
           ) {
-            return res.status(400).json({
-              error: `Row ${lineNumber}: ${column} is required.`
-            });
+            return rejectUpload(
+              `Row ${lineNumber}: ${column} is required.`
+            );
           }
 
-          if (column === "state_id" || column === "dataset_id") {
-            record[column] = rawValue;
-            continue;
-          }
-
-          if (column === "data_status") {
+          if (
+            column === "state_id" ||
+            column === "dataset_id" ||
+            column === "data_status"
+          ) {
             record[column] = rawValue;
             continue;
           }
@@ -431,53 +509,36 @@ app.post(
             const number = Number(rawValue);
 
             if (!Number.isFinite(number)) {
-              return res.status(400).json({
-                error: `Row ${lineNumber}: ${column} must be numeric.`
-              });
-            }
-
-            if (
-              column === "reporting_year" &&
-              !Number.isInteger(number)
-            ) {
-              return res.status(400).json({
-                error: `Row ${lineNumber}: reporting_year must be a whole number.`
-              });
+              return rejectUpload(
+                `Row ${lineNumber}: ${column} must be numeric.`
+              );
             }
 
             if (
               percentageColumns.includes(column) &&
               (number < 0 || number > 100)
             ) {
-              return res.status(400).json({
-                error: `Row ${lineNumber}: ${column} must be between 0 and 100.`
-              });
+              return rejectUpload(
+                `Row ${lineNumber}: ${column} must be between 0 and 100.`
+              );
             }
 
             if (
-              [
-                "population_millions_synthetic",
-                "mini_grid_sites_synthetic",
-                "solar_public_facility_projects_synthetic",
-                "illustrative_average_tariff_ngn_kwh"
-              ].includes(column) &&
+              nonNegativeColumns.includes(column) &&
               number < 0
             ) {
-              return res.status(400).json({
-                error: `Row ${lineNumber}: ${column} cannot be negative.`
-              });
+              return rejectUpload(
+                `Row ${lineNumber}: ${column} cannot be negative.`
+              );
             }
 
             if (
-              [
-                "mini_grid_sites_synthetic",
-                "solar_public_facility_projects_synthetic"
-              ].includes(column) &&
+              wholeNumberColumns.includes(column) &&
               !Number.isInteger(number)
             ) {
-              return res.status(400).json({
-                error: `Row ${lineNumber}: ${column} must be a whole number.`
-              });
+              return rejectUpload(
+                `Row ${lineNumber}: ${column} must be a whole number.`
+              );
             }
 
             record[column] = number;
@@ -487,6 +548,7 @@ app.post(
         records.push(record);
       }
 
+      // Upsert: matching state/year records are updated.
       const { data, error } = await adminSupabase
         .from("energy_indicators")
         .upsert(records, {
@@ -497,7 +559,7 @@ app.post(
       if (error) {
         console.error("CSV database upload error:", error);
 
-        await saveUploadHistory({
+        const history = await saveUploadHistory({
           req,
           status: "failed",
           rowsReceived,
@@ -505,43 +567,54 @@ app.post(
           errorMessage: error.message
         });
 
+        historyRecorded = !history.error;
+
         return res.status(400).json({
-          error: "Database upload failed: " + error.message
+          error: "Database upload failed: " + error.message,
+          historyRecorded
         });
       }
 
       const rowsProcessed = data?.length || 0;
 
-      const historyResult = await saveUploadHistory({
+      const history = await saveUploadHistory({
         req,
         status: "success",
         rowsReceived,
         rowsProcessed
       });
 
+      historyRecorded = !history.error;
+
       return res.status(201).json({
         success: true,
         message: "Energy indicators uploaded successfully.",
         uploadedRows: rowsProcessed,
         uploadedBy: req.adminUser.email,
-        historySaved: !historyResult.error
+        historySaved: historyRecorded,
+        warning: historyRecorded
+          ? null
+          : "Data uploaded, but upload history could not be saved."
       });
 
     } catch (error) {
       console.error("CSV upload error:", error);
 
-      if (req.file) {
-        await saveUploadHistory({
+      if (req.file && !historyRecorded) {
+        const history = await saveUploadHistory({
           req,
           status: "failed",
           rowsReceived,
           rowsProcessed: 0,
           errorMessage: error.message
         });
+
+        historyRecorded = !history.error;
       }
 
       return res.status(500).json({
-        error: "An unexpected error occurred during CSV upload."
+        error: "An unexpected error occurred during CSV upload.",
+        historyRecorded
       });
     }
   }
@@ -555,10 +628,15 @@ app.get("/api/states", async (req, res) => {
     .order("name");
 
   if (error) {
-    return res.status(500).json({ error: error.message });
+    return res.status(500).json({
+      error: error.message
+    });
   }
 
-  res.json({ count: data.length, data });
+  res.json({
+    count: data.length,
+    data
+  });
 });
 
 // Get energy indicators.
@@ -569,10 +647,15 @@ app.get("/api/indicators", async (req, res) => {
     .order("reporting_year", { ascending: false });
 
   if (error) {
-    return res.status(500).json({ error: error.message });
+    return res.status(500).json({
+      error: error.message
+    });
   }
 
-  res.json({ count: data.length, data });
+  res.json({
+    count: data.length,
+    data
+  });
 });
 
 // Get energy projects.
@@ -583,10 +666,15 @@ app.get("/api/projects", async (req, res) => {
     .order("project_name");
 
   if (error) {
-    return res.status(500).json({ error: error.message });
+    return res.status(500).json({
+      error: error.message
+    });
   }
 
-  res.json({ count: data.length, data });
+  res.json({
+    count: data.length,
+    data
+  });
 });
 
 // Dashboard summary.
@@ -598,7 +686,9 @@ app.get("/api/summary", async (req, res) => {
     );
 
   if (error) {
-    return res.status(500).json({ error: error.message });
+    return res.status(500).json({
+      error: error.message
+    });
   }
 
   const average = (field) => {
@@ -616,10 +706,15 @@ app.get("/api/summary", async (req, res) => {
     );
   };
 
-  const { count: projectCount, error: projectError } =
-    await supabase
-      .from("energy_projects")
-      .select("*", { count: "exact", head: true });
+  const {
+    count: projectCount,
+    error: projectError
+  } = await supabase
+    .from("energy_projects")
+    .select("*", {
+      count: "exact",
+      head: true
+    });
 
   if (projectError) {
     return res.status(500).json({
@@ -636,7 +731,8 @@ app.get("/api/summary", async (req, res) => {
       average("grid_supply_reliability_pct_synthetic"),
     averageCleanCookingAccess:
       average("clean_cooking_access_pct_synthetic"),
-    dataNotice: "Synthetic demonstration data, not official statistics."
+    dataNotice:
+      "Synthetic demonstration data, not official statistics."
   });
 });
 
