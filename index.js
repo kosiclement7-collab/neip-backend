@@ -1,6 +1,8 @@
 
 import express from "express";
 import cors from "cors";
+import multer from "multer";
+import { parse } from "csv-parse/sync";
 import { createClient } from "@supabase/supabase-js";
 
 const app = express();
@@ -10,18 +12,13 @@ app.use(express.json());
 
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseKey = process.env.SUPABASE_ANON_KEY;
+const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-if (!supabaseUrl || !supabaseKey) {
+if (!supabaseUrl || !supabaseKey || !serviceRoleKey) {
   throw new Error("Supabase environment variables are missing.");
 }
 
 const supabase = createClient(supabaseUrl, supabaseKey);
-
-const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-if (!serviceRoleKey) {
-  throw new Error("Supabase service role key is missing.");
-}
 
 const adminSupabase = createClient(
   supabaseUrl,
@@ -34,41 +31,105 @@ const adminSupabase = createClient(
   }
 );
 
+// CSV upload configuration
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5 * 1024 * 1024
+  },
+  fileFilter: (req, file, callback) => {
+    if (!file.originalname.toLowerCase().endsWith(".csv")) {
+      return callback(new Error("Only CSV files are allowed."));
+    }
+
+    callback(null, true);
+  }
+});
+
+// Exact database columns for energy indicators.
+// The id column is excluded because Supabase generates it.
+const indicatorColumns = [
+  "state_id",
+  "dataset_id",
+  "reporting_year",
+  "population_millions_synthetic",
+  "electricity_access_pct_synthetic",
+  "grid_supply_reliability_pct_synthetic",
+  "clean_cooking_access_pct_synthetic",
+  "mini_grid_sites_synthetic",
+  "solar_public_facility_projects_synthetic",
+  "illustrative_average_tariff_ngn_kwh",
+  "data_status"
+];
+
+const numericColumns = [
+  "reporting_year",
+  "population_millions_synthetic",
+  "electricity_access_pct_synthetic",
+  "grid_supply_reliability_pct_synthetic",
+  "clean_cooking_access_pct_synthetic",
+  "mini_grid_sites_synthetic",
+  "solar_public_facility_projects_synthetic",
+  "illustrative_average_tariff_ngn_kwh"
+];
+
+const percentageColumns = [
+  "electricity_access_pct_synthetic",
+  "grid_supply_reliability_pct_synthetic",
+  "clean_cooking_access_pct_synthetic"
+];
+
+// Administrator authorization
 async function requireAdmin(req, res, next) {
-  const authorization = req.headers.authorization || "";
-  const token = authorization.startsWith("Bearer ")
-    ? authorization.slice(7)
-    : null;
+  try {
+    const authorization = req.headers.authorization || "";
 
-  if (!token) {
-    return res.status(401).json({
-      error: "Authentication required."
+    const token = authorization.startsWith("Bearer ")
+      ? authorization.slice(7)
+      : null;
+
+    if (!token) {
+      return res.status(401).json({
+        error: "Authentication required."
+      });
+    }
+
+    const { data: userData, error: userError } =
+      await adminSupabase.auth.getUser(token);
+
+    if (userError || !userData.user) {
+      return res.status(401).json({
+        error: "Invalid or expired session."
+      });
+    }
+
+    const { data: roleData, error: roleError } =
+      await adminSupabase
+        .from("user_roles")
+        .select("role")
+        .eq("user_id", userData.user.id)
+        .maybeSingle();
+
+    if (
+      roleError ||
+      !roleData ||
+      roleData.role !== "admin"
+    ) {
+      return res.status(403).json({
+        error: "Administrator access denied."
+      });
+    }
+
+    req.adminUser = userData.user;
+    next();
+
+  } catch (error) {
+    console.error("Admin authorization error:", error);
+
+    return res.status(500).json({
+      error: "Administrator verification failed."
     });
   }
-
-  const { data: userData, error: userError } =
-    await adminSupabase.auth.getUser(token);
-
-  if (userError || !userData.user) {
-    return res.status(401).json({
-      error: "Invalid or expired session."
-    });
-  }
-
-  const { data: roleData, error: roleError } = await adminSupabase
-    .from("user_roles")
-    .select("role")
-    .eq("user_id", userData.user.id)
-    .maybeSingle();
-
-  if (roleError || !roleData || roleData.role !== "admin") {
-    return res.status(403).json({
-      error: "Administrator access denied."
-    });
-  }
-
-  req.adminUser = userData.user;
-  next();
 }
 
 // Administrator login
@@ -161,19 +222,7 @@ app.get("/api/admin/verify", async (req, res) => {
   });
 });
 
-
-app.get("/", (req, res) => {
-  res.json({
-    name: "Nigeria Energy Intelligence Platform",
-    status: "online",
-    version: "1.0.0"
-  });
-});
-
-app.get("/api/health", (req, res) => {
-  res.json({ status: "ok", service: "NEIP API" });
-});
-
+// Verify administrator permissions
 app.get("/api/admin/check", requireAdmin, (req, res) => {
   res.json({
     authenticated: true,
@@ -182,6 +231,220 @@ app.get("/api/admin/check", requireAdmin, (req, res) => {
   });
 });
 
+// NEW: Upload energy indicators CSV
+app.post(
+  "/api/admin/upload",
+  requireAdmin,
+  upload.single("file"),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          error: "Please select a CSV file."
+        });
+      }
+
+      // Parse CSV
+      let rows;
+
+      try {
+        rows = parse(req.file.buffer, {
+          bom: true,
+          skip_empty_lines: true,
+          trim: true,
+          relax_column_count: false
+        });
+      } catch (error) {
+        return res.status(400).json({
+          error: "Could not read CSV file: " + error.message
+        });
+      }
+
+      if (rows.length < 2) {
+        return res.status(400).json({
+          error: "CSV must contain a header and at least one data row."
+        });
+      }
+
+      // Validate headers
+      const headers = rows[0].map(value =>
+        String(value).trim()
+      );
+
+      if (new Set(headers).size !== headers.length) {
+        return res.status(400).json({
+          error: "CSV contains duplicate column headings."
+        });
+      }
+
+      const missingColumns = indicatorColumns.filter(
+        column => !headers.includes(column)
+      );
+
+      const unexpectedColumns = headers.filter(
+        column => !indicatorColumns.includes(column)
+      );
+
+      if (missingColumns.length || unexpectedColumns.length) {
+        return res.status(400).json({
+          error: "CSV column headings do not match the database.",
+          missingColumns,
+          unexpectedColumns,
+          expectedColumns: indicatorColumns
+        });
+      }
+
+      const columnIndexes = Object.fromEntries(
+        headers.map((header, index) => [header, index])
+      );
+
+      const dataRows = rows.slice(1);
+
+      if (dataRows.length > 5000) {
+        return res.status(400).json({
+          error: "Maximum upload size is 5,000 data rows per file."
+        });
+      }
+
+      const records = [];
+
+      // Validate and convert every CSV row
+      for (let i = 0; i < dataRows.length; i++) {
+        const csvRow = dataRows[i];
+        const lineNumber = i + 2;
+
+        if (csvRow.length !== headers.length) {
+          return res.status(400).json({
+            error: `CSV row ${lineNumber} has an incorrect number of fields.`
+          });
+        }
+
+        const record = {};
+
+        for (const column of indicatorColumns) {
+          const rawValue = String(
+            csvRow[columnIndexes[column]] ?? ""
+          ).trim();
+
+          if (
+            ["state_id", "dataset_id", "reporting_year", "data_status"]
+              .includes(column) &&
+            !rawValue
+          ) {
+            return res.status(400).json({
+              error: `Row ${lineNumber}: ${column} is required.`
+            });
+          }
+
+          if (column === "state_id" || column === "dataset_id") {
+            // Preserve UUID or numeric database IDs as strings.
+            record[column] = rawValue;
+            continue;
+          }
+
+          if (column === "data_status") {
+            record[column] = rawValue;
+            continue;
+          }
+
+          if (numericColumns.includes(column)) {
+            if (!rawValue) {
+              record[column] = null;
+              continue;
+            }
+
+            const number = Number(rawValue);
+
+            if (!Number.isFinite(number)) {
+              return res.status(400).json({
+                error: `Row ${lineNumber}: ${column} must be numeric.`
+              });
+            }
+
+            if (
+              column === "reporting_year" &&
+              !Number.isInteger(number)
+            ) {
+              return res.status(400).json({
+                error: `Row ${lineNumber}: reporting_year must be a whole number.`
+              });
+            }
+
+            if (
+              percentageColumns.includes(column) &&
+              (number < 0 || number > 100)
+            ) {
+              return res.status(400).json({
+                error: `Row ${lineNumber}: ${column} must be between 0 and 100.`
+              });
+            }
+
+            if (
+              [
+                "population_millions_synthetic",
+                "mini_grid_sites_synthetic",
+                "solar_public_facility_projects_synthetic",
+                "illustrative_average_tariff_ngn_kwh"
+              ].includes(column) &&
+              number < 0
+            ) {
+              return res.status(400).json({
+                error: `Row ${lineNumber}: ${column} cannot be negative.`
+              });
+            }
+
+            if (
+              [
+                "mini_grid_sites_synthetic",
+                "solar_public_facility_projects_synthetic"
+              ].includes(column) &&
+              !Number.isInteger(number)
+            ) {
+              return res.status(400).json({
+                error: `Row ${lineNumber}: ${column} must be a whole number.`
+              });
+            }
+
+            record[column] = number;
+          }
+        }
+
+        records.push(record);
+      }
+
+      // Insert new records only.
+      // Existing records are not updated or deleted.
+      // Supabase automatically generates the id column.
+      const { data, error } = await adminSupabase
+        .from("energy_indicators")
+        .insert(records)
+        .select("id");
+
+      if (error) {
+        console.error("CSV database insertion error:", error);
+
+        return res.status(400).json({
+          error: "Database upload failed: " + error.message
+        });
+      }
+
+      return res.status(201).json({
+        success: true,
+        message: "Energy indicators uploaded successfully.",
+        uploadedRows: data.length,
+        uploadedBy: req.adminUser.email
+      });
+
+    } catch (error) {
+      console.error("CSV upload error:", error);
+
+      return res.status(500).json({
+        error: "An unexpected error occurred during CSV upload."
+      });
+    }
+  }
+);
+
 // Get all Nigerian states and FCT
 app.get("/api/states", async (req, res) => {
   const { data, error } = await supabase
@@ -189,7 +452,9 @@ app.get("/api/states", async (req, res) => {
     .select("*")
     .order("name");
 
-  if (error) return res.status(500).json({ error: error.message });
+  if (error) {
+    return res.status(500).json({ error: error.message });
+  }
 
   res.json({ count: data.length, data });
 });
@@ -201,7 +466,9 @@ app.get("/api/indicators", async (req, res) => {
     .select("*, states(name, state_code)")
     .order("reporting_year", { ascending: false });
 
-  if (error) return res.status(500).json({ error: error.message });
+  if (error) {
+    return res.status(500).json({ error: error.message });
+  }
 
   res.json({ count: data.length, data });
 });
@@ -213,7 +480,9 @@ app.get("/api/projects", async (req, res) => {
     .select("*, states(name, state_code)")
     .order("project_name");
 
-  if (error) return res.status(500).json({ error: error.message });
+  if (error) {
+    return res.status(500).json({ error: error.message });
+  }
 
   res.json({ count: data.length, data });
 });
@@ -226,18 +495,22 @@ app.get("/api/summary", async (req, res) => {
       "electricity_access_pct_synthetic, grid_supply_reliability_pct_synthetic, clean_cooking_access_pct_synthetic"
     );
 
-  if (error) return res.status(500).json({ error: error.message });
+  if (error) {
+    return res.status(500).json({ error: error.message });
+  }
 
   const average = (field) => {
     const values = data
       .map(row => Number(row[field]))
-      .filter(Number.isFinite);
+      .filter(value => Number.isFinite(value));
 
     if (!values.length) return null;
 
     return Number(
-      (values.reduce((sum, value) => sum + value, 0) / values.length)
-        .toFixed(2)
+      (
+        values.reduce((sum, value) => sum + value, 0) /
+        values.length
+      ).toFixed(2)
     );
   };
 
@@ -247,7 +520,9 @@ app.get("/api/summary", async (req, res) => {
       .select("*", { count: "exact", head: true });
 
   if (projectError) {
-    return res.status(500).json({ error: projectError.message });
+    return res.status(500).json({
+      error: projectError.message
+    });
   }
 
   res.json({
@@ -263,15 +538,51 @@ app.get("/api/summary", async (req, res) => {
   });
 });
 
+// Home endpoint
+app.get("/", (req, res) => {
+  res.json({
+    name: "Nigeria Energy Intelligence Platform",
+    status: "online",
+    version: "1.0.0"
+  });
+});
+
+// Health check
+app.get("/api/health", (req, res) => {
+  res.json({
+    status: "ok",
+    service: "NEIP API"
+  });
+});
+
 // Handle unknown endpoints
 app.use((req, res) => {
-  res.status(404).json({ error: "Endpoint not found" });
+  res.status(404).json({
+    error: "Endpoint not found"
+  });
 });
 
 // Handle server errors
 app.use((err, req, res, next) => {
   console.error(err);
-  res.status(500).json({ error: "Internal server error" });
+
+  if (err instanceof multer.MulterError) {
+    return res.status(400).json({
+      error: err.code === "LIMIT_FILE_SIZE"
+        ? "CSV file must not exceed 5 MB."
+        : err.message
+    });
+  }
+
+  if (err.message === "Only CSV files are allowed.") {
+    return res.status(400).json({
+      error: err.message
+    });
+  }
+
+  res.status(500).json({
+    error: "Internal server error."
+  });
 });
 
 export default app;
