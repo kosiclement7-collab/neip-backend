@@ -1,4 +1,3 @@
-
 import express from "express";
 import cors from "cors";
 import multer from "multer";
@@ -31,7 +30,6 @@ const adminSupabase = createClient(
   }
 );
 
-// CSV upload configuration
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -46,8 +44,6 @@ const upload = multer({
   }
 });
 
-// Exact database columns for energy indicators.
-// The id column is excluded because Supabase generates it.
 const indicatorColumns = [
   "state_id",
   "dataset_id",
@@ -79,7 +75,43 @@ const percentageColumns = [
   "clean_cooking_access_pct_synthetic"
 ];
 
-// Administrator authorization
+// Save upload history in Supabase.
+async function saveUploadHistory({
+  req,
+  status,
+  rowsReceived = 0,
+  rowsProcessed = 0,
+  errorMessage = null
+}) {
+  const result = await adminSupabase
+    .from("dataset_upload_history")
+    .insert({
+      dataset_name: "Energy Indicators",
+      source_name: req.body?.sourceName?.trim() || "Not provided",
+      reporting_period: req.body?.reportingPeriod?.trim() || null,
+      source_notes: req.body?.sourceNotes?.trim() || null,
+      file_name: req.file?.originalname || "Unknown file",
+      file_size_bytes: req.file?.size || 0,
+      rows_received: rowsReceived,
+      rows_processed: rowsProcessed,
+      status,
+      error_message: errorMessage,
+      uploaded_by: req.adminUser?.email || "Unknown administrator",
+      metadata: {
+        upload_method: "CSV",
+        conflict_resolution: "Upsert on state_id,reporting_year",
+        data_notice: "Synthetic demonstration data"
+      }
+    });
+
+  if (result.error) {
+    console.error("Upload history database error:", result.error);
+  }
+
+  return result;
+}
+
+// Administrator authorization.
 async function requireAdmin(req, res, next) {
   try {
     const authorization = req.headers.authorization || "";
@@ -132,7 +164,7 @@ async function requireAdmin(req, res, next) {
   }
 }
 
-// Administrator login
+// Administrator login.
 app.post("/api/admin/login", async (req, res) => {
   const { email, password } = req.body;
 
@@ -176,7 +208,7 @@ app.post("/api/admin/login", async (req, res) => {
   });
 });
 
-// Verify administrator access
+// Verify administrator access.
 app.get("/api/admin/verify", async (req, res) => {
   const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
 
@@ -222,7 +254,7 @@ app.get("/api/admin/verify", async (req, res) => {
   });
 });
 
-// Verify administrator permissions
+// Verify administrator permissions.
 app.get("/api/admin/check", requireAdmin, (req, res) => {
   res.json({
     authenticated: true,
@@ -231,12 +263,50 @@ app.get("/api/admin/check", requireAdmin, (req, res) => {
   });
 });
 
-// NEW: Upload energy indicators CSV
+// NEW: Retrieve upload history.
+app.get("/api/admin/upload-history", requireAdmin, async (req, res) => {
+  try {
+    const limit = Math.min(
+      Math.max(Number(req.query.limit) || 50, 1),
+      200
+    );
+
+    const { data, error } = await adminSupabase
+      .from("dataset_upload_history")
+      .select("*")
+      .order("uploaded_at", { ascending: false })
+      .limit(limit);
+
+    if (error) {
+      console.error("Upload history retrieval error:", error);
+
+      return res.status(500).json({
+        error: "Could not retrieve upload history."
+      });
+    }
+
+    res.json({
+      count: data.length,
+      data
+    });
+
+  } catch (error) {
+    console.error("Upload history error:", error);
+
+    res.status(500).json({
+      error: "Unexpected error retrieving upload history."
+    });
+  }
+});
+
+// CSV upload.
 app.post(
   "/api/admin/upload",
   requireAdmin,
   upload.single("file"),
   async (req, res) => {
+    let rowsReceived = 0;
+
     try {
       if (!req.file) {
         return res.status(400).json({
@@ -244,7 +314,14 @@ app.post(
         });
       }
 
-      // Parse CSV
+      const sourceName = req.body.sourceName?.trim();
+
+      if (!sourceName) {
+        return res.status(400).json({
+          error: "Please provide the dataset source name."
+        });
+      }
+
       let rows;
 
       try {
@@ -266,7 +343,6 @@ app.post(
         });
       }
 
-      // Validate headers
       const headers = rows[0].map(value =>
         String(value).trim()
       );
@@ -299,6 +375,7 @@ app.post(
       );
 
       const dataRows = rows.slice(1);
+      rowsReceived = dataRows.length;
 
       if (dataRows.length > 5000) {
         return res.status(400).json({
@@ -308,7 +385,6 @@ app.post(
 
       const records = [];
 
-      // Validate and convert every CSV row
       for (let i = 0; i < dataRows.length; i++) {
         const csvRow = dataRows[i];
         const lineNumber = i + 2;
@@ -337,7 +413,6 @@ app.post(
           }
 
           if (column === "state_id" || column === "dataset_id") {
-            // Preserve UUID or numeric database IDs as strings.
             record[column] = rawValue;
             continue;
           }
@@ -412,34 +487,58 @@ app.post(
         records.push(record);
       }
 
-      // Insert new records only.
-      // Existing records are not updated or deleted.
-      // Supabase automatically generates the id column.
-      
-const { data, error } = await adminSupabase
-  .from("energy_indicators")
-  .upsert(records, {
-    onConflict: "state_id,reporting_year"
-  })
-  .select("id");
+      const { data, error } = await adminSupabase
+        .from("energy_indicators")
+        .upsert(records, {
+          onConflict: "state_id,reporting_year"
+        })
+        .select("id");
 
       if (error) {
-        console.error("CSV database insertion error:", error);
+        console.error("CSV database upload error:", error);
+
+        await saveUploadHistory({
+          req,
+          status: "failed",
+          rowsReceived,
+          rowsProcessed: 0,
+          errorMessage: error.message
+        });
 
         return res.status(400).json({
           error: "Database upload failed: " + error.message
         });
       }
 
+      const rowsProcessed = data?.length || 0;
+
+      const historyResult = await saveUploadHistory({
+        req,
+        status: "success",
+        rowsReceived,
+        rowsProcessed
+      });
+
       return res.status(201).json({
         success: true,
         message: "Energy indicators uploaded successfully.",
-        uploadedRows: data.length,
-        uploadedBy: req.adminUser.email
+        uploadedRows: rowsProcessed,
+        uploadedBy: req.adminUser.email,
+        historySaved: !historyResult.error
       });
 
     } catch (error) {
       console.error("CSV upload error:", error);
+
+      if (req.file) {
+        await saveUploadHistory({
+          req,
+          status: "failed",
+          rowsReceived,
+          rowsProcessed: 0,
+          errorMessage: error.message
+        });
+      }
 
       return res.status(500).json({
         error: "An unexpected error occurred during CSV upload."
@@ -448,7 +547,7 @@ const { data, error } = await adminSupabase
   }
 );
 
-// Get all Nigerian states and FCT
+// Get all Nigerian states and FCT.
 app.get("/api/states", async (req, res) => {
   const { data, error } = await supabase
     .from("states")
@@ -462,7 +561,7 @@ app.get("/api/states", async (req, res) => {
   res.json({ count: data.length, data });
 });
 
-// Get energy indicators
+// Get energy indicators.
 app.get("/api/indicators", async (req, res) => {
   const { data, error } = await supabase
     .from("energy_indicators")
@@ -476,7 +575,7 @@ app.get("/api/indicators", async (req, res) => {
   res.json({ count: data.length, data });
 });
 
-// Get energy projects
+// Get energy projects.
 app.get("/api/projects", async (req, res) => {
   const { data, error } = await supabase
     .from("energy_projects")
@@ -490,7 +589,7 @@ app.get("/api/projects", async (req, res) => {
   res.json({ count: data.length, data });
 });
 
-// Get dashboard summary
+// Dashboard summary.
 app.get("/api/summary", async (req, res) => {
   const { data, error } = await supabase
     .from("energy_indicators")
@@ -541,7 +640,7 @@ app.get("/api/summary", async (req, res) => {
   });
 });
 
-// Home endpoint
+// Home endpoint.
 app.get("/", (req, res) => {
   res.json({
     name: "Nigeria Energy Intelligence Platform",
@@ -550,7 +649,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// Health check
+// Health check.
 app.get("/api/health", (req, res) => {
   res.json({
     status: "ok",
@@ -558,14 +657,14 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// Handle unknown endpoints
+// Unknown endpoints.
 app.use((req, res) => {
   res.status(404).json({
     error: "Endpoint not found"
   });
 });
 
-// Handle server errors
+// Error handler.
 app.use((err, req, res, next) => {
   console.error(err);
 
