@@ -1,5 +1,5 @@
 
-import express from "express";
+import express from "express";import { createHash } from "node:crypto";
 import cors from "cors";
 import multer from "multer";
 import { parse } from "csv-parse/sync";
@@ -138,7 +138,12 @@ async function saveUploadHistory({
     return { error };
   }
 }
-
+// Hash administrator access tokens before database storage.
+function hashAdminToken(token) {
+  return createHash("sha256")
+    .update(token)
+    .digest("hex");
+}
 // Administrator authorization.
 async function requireAdmin(req, res, next) {
   try {
