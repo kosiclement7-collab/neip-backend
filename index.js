@@ -236,7 +236,27 @@ app.post("/api/admin/login", async (req, res) => {
         error: "Administrator access denied."
       });
     }
+    const tokenHash = hashAdminToken(
+      data.session.access_token
+    );
 
+    const { error: sessionError } = await adminSupabase
+      .from("admin_sessions")
+      .insert({
+        user_id: data.user.id,
+        token_hash: tokenHash,
+        expires_at: new Date(
+          data.session.expires_at * 1000
+        ).toISOString()
+      });
+
+    if (sessionError) {
+      console.error("Admin session registration error:", sessionError);
+
+      return res.status(500).json({
+        error: "Could not register administrator session."
+      });
+    }
     res.json({
       message: "Administrator login successful.",
       access_token: data.session.access_token,
