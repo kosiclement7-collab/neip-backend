@@ -18,7 +18,17 @@ if (!supabaseUrl || !supabaseKey || !serviceRoleKey) {
   throw new Error("Supabase environment variables are missing.");
 }
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+const supabase = createClient(
+  supabaseUrl,
+  supabaseKey,
+  {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+      detectSessionInUrl: false
+    }
+  }
+);
 
 const adminSupabase = createClient(
   supabaseUrl,
