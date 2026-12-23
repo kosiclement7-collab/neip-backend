@@ -167,7 +167,23 @@ async function requireAdmin(req, res, next) {
         error: "Invalid or expired session."
       });
     }
+    const tokenHash = hashAdminToken(token);
 
+    const { data: activeSession, error: sessionError } =
+      await adminSupabase
+        .from("admin_sessions")
+        .select("id")
+        .eq("token_hash", tokenHash)
+        .eq("user_id", userData.user.id)
+        .is("revoked_at", null)
+        .gt("expires_at", new Date().toISOString())
+        .maybeSingle();
+
+    if (sessionError || !activeSession) {
+      return res.status(401).json({
+        error: "Administrator session is expired or revoked."
+      });
+    }
     const { data: roleData, error: roleError } =
       await adminSupabase
         .from("user_roles")
