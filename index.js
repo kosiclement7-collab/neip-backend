@@ -1,5 +1,6 @@
 
-import express from "express";import { createHash } from "node:crypto";
+import express from "express";
+import { createHash } from "node:crypto";
 import cors from "cors";
 import multer from "multer";
 import { parse } from "csv-parse/sync";
@@ -18,6 +19,7 @@ if (!supabaseUrl || !supabaseKey || !serviceRoleKey) {
   throw new Error("Supabase environment variables are missing.");
 }
 
+// Public/read-only Supabase client.
 const supabase = createClient(
   supabaseUrl,
   supabaseKey,
@@ -30,17 +32,21 @@ const supabase = createClient(
   }
 );
 
+// Server-side privileged Supabase client.
+// Never expose this key to the frontend.
 const adminSupabase = createClient(
   supabaseUrl,
   serviceRoleKey,
   {
     auth: {
       autoRefreshToken: false,
-      persistSession: false
+      persistSession: false,
+      detectSessionInUrl: false
     }
   }
 );
 
+// CSV upload configuration.
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -55,6 +61,7 @@ const upload = multer({
   }
 });
 
+// Required CSV columns.
 const indicatorColumns = [
   "state_id",
   "dataset_id",
@@ -98,6 +105,13 @@ const wholeNumberColumns = [
   "mini_grid_sites_synthetic",
   "solar_public_facility_projects_synthetic"
 ];
+
+// Hash administrator access tokens before database storage.
+function hashAdminToken(token) {
+  return createHash("sha256")
+    .update(token)
+    .digest("hex");
+}
 
 // Save dataset upload history.
 async function saveUploadHistory({
@@ -148,62 +162,89 @@ async function saveUploadHistory({
     return { error };
   }
 }
-// Hash administrator access tokens before database storage.
-function hashAdminToken(token) {
-  return createHash("sha256")
-    .update(token)
-    .digest("hex");
-}
-// Administrator authorization.
+
+// Administrator authorization middleware.
+// Checks Supabase authentication, active session and admin role.
 async function requireAdmin(req, res, next) {
-  ;
-    try {
-  const authorization =
-    req.headers.authorization || "";
+  try {
+    const authorization = req.headers.authorization || "";
 
-  const token = authorization.startsWith("Bearer ")
-    ? authorization.slice(7)
-    : null;
+    const token = authorization.startsWith("Bearer ")
+      ? authorization.slice(7).trim()
+      : null;
 
-  if (!token) {
-    return res.status(401).json({
-      error: "Authentication required."
-    });
-  }
+    if (!token) {
+      return res.status(401).json({
+        error: "Authentication required."
+      });
+    }
 
-  const tokenHash = hashAdminToken(token);
+    // Verify the Supabase access token.
+    const { data: userData, error: userError } =
+      await adminSupabase.auth.getUser(token);
 
-  const { error } = await adminSupabase
-    .from("admin_sessions")
-    .update({
-      revoked_at: new Date().toISOString()
-    })
-    .eq("token_hash", tokenHash)
-    .eq("user_id", req.adminUser.id)
-    .is("revoked_at", null);
+    if (userError || !userData.user) {
+      return res.status(401).json({
+        error: "Invalid or expired session."
+      });
+    }
 
-  if (error) {
-    console.error("Admin session revocation error:", error);
+    // Check the server-side session registry.
+    const tokenHash = hashAdminToken(token);
 
-    return res.status(500).json({
-      error: "Could not revoke administrator session."
-    });
-  }
+    const { data: activeSession, error: sessionError } =
+      await adminSupabase
+        .from("admin_sessions")
+        .select("id")
+        .eq("token_hash", tokenHash)
+        .eq("user_id", userData.user.id)
+        .is("revoked_at", null)
+        .gt("expires_at", new Date().toISOString())
+        .maybeSingle();
 
-  return res.json({
-    success: true,
-    message: "Administrator session revoked successfully."
-  });
+    if (sessionError) {
+      console.error("Admin session verification error:", sessionError);
 
-} catch (error) {
-  console.error("Admin logout exception:", error);
+      return res.status(500).json({
+        error: "Could not verify administrator session."
+      });
+    }
 
-  return res.status(500).json({
-    error: "Administrator logout failed."
-  });
-}
+    if (!activeSession) {
+      return res.status(401).json({
+        error: "Administrator session is expired or revoked."
+      });
+    }
 
-  catch (error) {
+    // Verify administrator role.
+    const { data: roleData, error: roleError } =
+      await adminSupabase
+        .from("user_roles")
+        .select("role")
+        .eq("user_id", userData.user.id)
+        .maybeSingle();
+
+    if (roleError) {
+      console.error("Admin role verification error:", roleError);
+
+      return res.status(500).json({
+        error: "Could not verify administrator permissions."
+      });
+    }
+
+    if (!roleData || roleData.role !== "admin") {
+      return res.status(403).json({
+        error: "Administrator access denied."
+      });
+    }
+
+    req.adminUser = userData.user;
+    req.adminToken = token;
+    req.adminSession = activeSession;
+
+    return next();
+
+  } catch (error) {
     console.error("Admin authorization error:", error);
 
     return res.status(500).json({
@@ -215,7 +256,7 @@ async function requireAdmin(req, res, next) {
 // Administrator login.
 app.post("/api/admin/login", async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
 
     if (!email || !password) {
       return res.status(400).json({
@@ -223,48 +264,58 @@ app.post("/api/admin/login", async (req, res) => {
       });
     }
 
+    // Authenticate with Supabase.
     const { data, error } =
       await supabase.auth.signInWithPassword({
         email,
         password
       });
 
-    if (error || !data.user) {
+    if (error || !data.user || !data.session) {
       return res.status(401).json({
         error: "Invalid login credentials."
       });
     }
 
+    // Check administrator role.
     const { data: roleData, error: roleError } =
-      await supabase
+      await adminSupabase
         .from("user_roles")
         .select("role")
         .eq("user_id", data.user.id)
         .maybeSingle();
 
-    if (
-      roleError ||
-      !roleData ||
-      roleData.role !== "admin"
-    ) {
+    if (roleError) {
+      console.error("Admin login role error:", roleError);
+
+      return res.status(500).json({
+        error: "Could not verify administrator permissions."
+      });
+    }
+
+    if (!roleData || roleData.role !== "admin") {
       return res.status(403).json({
         error: "Administrator access denied."
       });
     }
-    // Remove expired and previously revoked sessions.
-const { error: cleanupError } = await adminSupabase
-  .from("admin_sessions")
-  .delete()
-  .or(
-    `expires_at.lt.${new Date().toISOString()},revoked_at.not.is.null`
-  );
 
-if (cleanupError) {
-  console.error(
-    "Administrator session cleanup warning:",
-    cleanupError
-  );
-}const tokenHash = hashAdminToken(
+    // Remove expired and previously revoked sessions.
+    const { error: cleanupError } = await adminSupabase
+      .from("admin_sessions")
+      .delete()
+      .or(
+        `expires_at.lt.${new Date().toISOString()},revoked_at.not.is.null`
+      );
+
+    if (cleanupError) {
+      console.error(
+        "Administrator session cleanup warning:",
+        cleanupError
+      );
+    }
+
+    // Register the new administrator session.
+    const tokenHash = hashAdminToken(
       data.session.access_token
     );
 
@@ -278,29 +329,18 @@ if (cleanupError) {
         ).toISOString()
       });
 
-        if (sessionError) {
+    if (sessionError) {
       console.error(
         "Admin session registration error:",
         sessionError
       );
 
-      try {
-        await adminSupabase.auth.admin.signOut(
-          data.session.access_token,
-          "local"
-        );
-      } catch (logoutError) {
-        console.error(
-          "Failed to terminate unregistered session:",
-          logoutError
-        );
-      }
-
       return res.status(500).json({
         error: "Could not register administrator session. Please try again."
       });
     }
-    res.json({
+
+    return res.json({
       message: "Administrator login successful.",
       access_token: data.session.access_token,
       user: {
@@ -313,47 +353,39 @@ if (cleanupError) {
   } catch (error) {
     console.error("Admin login error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       error: "Administrator login failed."
     });
   }
 });
+
 // Secure administrator logout.
+// Revokes the server-side session.
 app.post(
   "/api/admin/logout",
   requireAdmin,
   async (req, res) => {
     try {
-      const authorization =
-        req.headers.authorization || "";
-
-      const token = authorization.startsWith("Bearer ")
-        ? authorization.slice(7)
-        : null;
-
-      if (!token) {
-        return res.status(401).json({
-          error: "Authentication required."
-        });
-      }
-
-      const { error } =
-        await adminSupabase.auth.admin.signOut(
-          token,
-          "local"
-        );
+      const { error } = await adminSupabase
+        .from("admin_sessions")
+        .update({
+          revoked_at: new Date().toISOString()
+        })
+        .eq("id", req.adminSession.id)
+        .eq("user_id", req.adminUser.id)
+        .is("revoked_at", null);
 
       if (error) {
-        console.error("Admin logout error:", error);
+        console.error("Admin session revocation error:", error);
 
         return res.status(500).json({
-          error: "Could not terminate administrator session."
+          error: "Could not revoke administrator session."
         });
       }
 
       return res.json({
         success: true,
-        message: "Administrator session terminated successfully."
+        message: "Administrator session revoked successfully."
       });
 
     } catch (error) {
@@ -365,23 +397,32 @@ app.post(
     }
   }
 );
-// Verify administrator access.
+
 // Verify administrator access and active session.
-app.get("/api/admin/verify", requireAdmin, (req, res) => {
-  res.json({
-    authenticated: true,
-    role: "admin",
-    email: req.adminUser.email
-  });
-});
+app.get(
+  "/api/admin/verify",
+  requireAdmin,
+  (req, res) => {
+    res.json({
+      authenticated: true,
+      role: "admin",
+      email: req.adminUser.email
+    });
+  }
+);
+
 // Verify administrator permissions.
-app.get("/api/admin/check", requireAdmin, (req, res) => {
-  res.json({
-    authenticated: true,
-    message: "Administrator permissions verified.",
-    email: req.adminUser.email
-  });
-});
+app.get(
+  "/api/admin/check",
+  requireAdmin,
+  (req, res) => {
+    res.json({
+      authenticated: true,
+      message: "Administrator permissions verified.",
+      email: req.adminUser.email
+    });
+  }
+);
 
 // Retrieve upload history.
 app.get(
@@ -408,7 +449,7 @@ app.get(
         });
       }
 
-      res.json({
+      return res.json({
         count: data.length,
         data
       });
@@ -416,7 +457,7 @@ app.get(
     } catch (error) {
       console.error("Upload history error:", error);
 
-      res.status(500).json({
+      return res.status(500).json({
         error: "Unexpected error retrieving upload history."
       });
     }
@@ -618,6 +659,16 @@ app.post(
               );
             }
 
+            if (
+              column === "reporting_year" &&
+              (number < 2000 ||
+                number > new Date().getFullYear())
+            ) {
+              return rejectUpload(
+                `Row ${lineNumber}: reporting_year is outside the permitted range.`
+              );
+            }
+
             record[column] = number;
           }
         }
@@ -699,118 +750,154 @@ app.post(
 
 // Get all Nigerian states and FCT.
 app.get("/api/states", async (req, res) => {
-  const { data, error } = await supabase
-    .from("states")
-    .select("*")
-    .order("name");
+  try {
+    const { data, error } = await supabase
+      .from("states")
+      .select("*")
+      .order("name");
 
-  if (error) {
+    if (error) {
+      return res.status(500).json({
+        error: error.message
+      });
+    }
+
+    return res.json({
+      count: data.length,
+      data
+    });
+
+  } catch (error) {
+    console.error("States retrieval error:", error);
+
     return res.status(500).json({
-      error: error.message
+      error: "Could not retrieve states."
     });
   }
-
-  res.json({
-    count: data.length,
-    data
-  });
 });
 
 // Get energy indicators.
 app.get("/api/indicators", async (req, res) => {
-  const { data, error } = await supabase
-    .from("energy_indicators")
-    .select("*, states(name, state_code)")
-    .order("reporting_year", { ascending: false });
+  try {
+    const { data, error } = await supabase
+      .from("energy_indicators")
+      .select("*, states(name, state_code)")
+      .order("reporting_year", { ascending: false });
 
-  if (error) {
+    if (error) {
+      return res.status(500).json({
+        error: error.message
+      });
+    }
+
+    return res.json({
+      count: data.length,
+      data
+    });
+
+  } catch (error) {
+    console.error("Indicators retrieval error:", error);
+
     return res.status(500).json({
-      error: error.message
+      error: "Could not retrieve energy indicators."
     });
   }
-
-  res.json({
-    count: data.length,
-    data
-  });
 });
 
 // Get energy projects.
 app.get("/api/projects", async (req, res) => {
-  const { data, error } = await supabase
-    .from("energy_projects")
-    .select("*, states(name, state_code)")
-    .order("project_name");
+  try {
+    const { data, error } = await supabase
+      .from("energy_projects")
+      .select("*, states(name, state_code)")
+      .order("project_name");
 
-  if (error) {
+    if (error) {
+      return res.status(500).json({
+        error: error.message
+      });
+    }
+
+    return res.json({
+      count: data.length,
+      data
+    });
+
+  } catch (error) {
+    console.error("Projects retrieval error:", error);
+
     return res.status(500).json({
-      error: error.message
+      error: "Could not retrieve energy projects."
     });
   }
-
-  res.json({
-    count: data.length,
-    data
-  });
 });
 
 // Dashboard summary.
 app.get("/api/summary", async (req, res) => {
-  const { data, error } = await supabase
-    .from("energy_indicators")
-    .select(
-      "electricity_access_pct_synthetic, grid_supply_reliability_pct_synthetic, clean_cooking_access_pct_synthetic"
-    );
+  try {
+    const { data, error } = await supabase
+      .from("energy_indicators")
+      .select(
+        "electricity_access_pct_synthetic, grid_supply_reliability_pct_synthetic, clean_cooking_access_pct_synthetic"
+      );
 
-  if (error) {
+    if (error) {
+      return res.status(500).json({
+        error: error.message
+      });
+    }
+
+    const average = (field) => {
+      const values = data
+        .map(row => Number(row[field]))
+        .filter(value => Number.isFinite(value));
+
+      if (!values.length) return null;
+
+      return Number(
+        (
+          values.reduce((sum, value) => sum + value, 0) /
+          values.length
+        ).toFixed(2)
+      );
+    };
+
+    const {
+      count: projectCount,
+      error: projectError
+    } = await supabase
+      .from("energy_projects")
+      .select("*", {
+        count: "exact",
+        head: true
+      });
+
+    if (projectError) {
+      return res.status(500).json({
+        error: projectError.message
+      });
+    }
+
+    return res.json({
+      statesCovered: data.length,
+      totalProjects: projectCount,
+      averageElectricityAccess:
+        average("electricity_access_pct_synthetic"),
+      averageGridReliability:
+        average("grid_supply_reliability_pct_synthetic"),
+      averageCleanCookingAccess:
+        average("clean_cooking_access_pct_synthetic"),
+      dataNotice:
+        "Synthetic demonstration data, not official statistics."
+    });
+
+  } catch (error) {
+    console.error("Dashboard summary error:", error);
+
     return res.status(500).json({
-      error: error.message
+      error: "Could not retrieve dashboard summary."
     });
   }
-
-  const average = (field) => {
-    const values = data
-      .map(row => Number(row[field]))
-      .filter(value => Number.isFinite(value));
-
-    if (!values.length) return null;
-
-    return Number(
-      (
-        values.reduce((sum, value) => sum + value, 0) /
-        values.length
-      ).toFixed(2)
-    );
-  };
-
-  const {
-    count: projectCount,
-    error: projectError
-  } = await supabase
-    .from("energy_projects")
-    .select("*", {
-      count: "exact",
-      head: true
-    });
-
-  if (projectError) {
-    return res.status(500).json({
-      error: projectError.message
-    });
-  }
-
-  res.json({
-    statesCovered: data.length,
-    totalProjects: projectCount,
-    averageElectricityAccess:
-      average("electricity_access_pct_synthetic"),
-    averageGridReliability:
-      average("grid_supply_reliability_pct_synthetic"),
-    averageCleanCookingAccess:
-      average("clean_cooking_access_pct_synthetic"),
-    dataNotice:
-      "Synthetic demonstration data, not official statistics."
-  });
 });
 
 // Home endpoint.
@@ -837,9 +924,9 @@ app.use((req, res) => {
   });
 });
 
-// Error handler.
+// Central error handler.
 app.use((err, req, res, next) => {
-  console.error(err);
+  console.error("Backend error:", err);
 
   if (err instanceof multer.MulterError) {
     return res.status(400).json({
@@ -855,7 +942,7 @@ app.use((err, req, res, next) => {
     });
   }
 
-  res.status(500).json({
+  return res.status(500).json({
     error: "Internal server error."
   });
 });
