@@ -250,7 +250,53 @@ app.post("/api/admin/login", async (req, res) => {
     });
   }
 });
+// Secure administrator logout.
+app.post(
+  "/api/admin/logout",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const authorization =
+        req.headers.authorization || "";
 
+      const token = authorization.startsWith("Bearer ")
+        ? authorization.slice(7)
+        : null;
+
+      if (!token) {
+        return res.status(401).json({
+          error: "Authentication required."
+        });
+      }
+
+      const { error } =
+        await adminSupabase.auth.admin.signOut(
+          token,
+          "local"
+        );
+
+      if (error) {
+        console.error("Admin logout error:", error);
+
+        return res.status(500).json({
+          error: "Could not terminate administrator session."
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: "Administrator session terminated successfully."
+      });
+
+    } catch (error) {
+      console.error("Admin logout exception:", error);
+
+      return res.status(500).json({
+        error: "Administrator logout failed."
+      });
+    }
+  }
+);
 // Verify administrator access.
 app.get("/api/admin/verify", async (req, res) => {
   const token = req.headers.authorization?.replace(
