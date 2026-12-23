@@ -255,11 +255,26 @@ app.post("/api/admin/login", async (req, res) => {
         ).toISOString()
       });
 
-    if (sessionError) {
-      console.error("Admin session registration error:", sessionError);
+        if (sessionError) {
+      console.error(
+        "Admin session registration error:",
+        sessionError
+      );
+
+      try {
+        await adminSupabase.auth.admin.signOut(
+          data.session.access_token,
+          "local"
+        );
+      } catch (logoutError) {
+        console.error(
+          "Failed to terminate unregistered session:",
+          logoutError
+        );
+      }
 
       return res.status(500).json({
-        error: "Could not register administrator session."
+        error: "Could not register administrator session. Please try again."
       });
     }
     res.json({
