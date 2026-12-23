@@ -251,7 +251,20 @@ app.post("/api/admin/login", async (req, res) => {
         error: "Administrator access denied."
       });
     }
-    const tokenHash = hashAdminToken(
+    // Remove expired and previously revoked sessions.
+const { error: cleanupError } = await adminSupabase
+  .from("admin_sessions")
+  .delete()
+  .or(
+    `expires_at.lt.${new Date().toISOString()},revoked_at.not.is.null`
+  );
+
+if (cleanupError) {
+  console.error(
+    "Administrator session cleanup warning:",
+    cleanupError
+  );
+}const tokenHash = hashAdminToken(
       data.session.access_token
     );
 
