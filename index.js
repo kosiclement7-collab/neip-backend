@@ -328,51 +328,14 @@ app.post(
   }
 );
 // Verify administrator access.
-app.get("/api/admin/verify", async (req, res) => {
-  const token = req.headers.authorization?.replace(
-    /^Bearer\s+/i,
-    ""
-  );
-
-  if (!token) {
-    return res.status(401).json({
-      error: "Authentication required."
-    });
-  }
-
-  const { data: userData, error: userError } =
-    await adminSupabase.auth.getUser(token);
-
-  if (userError || !userData.user) {
-    return res.status(401).json({
-      error: "Invalid or expired session."
-    });
-  }
-
-  const { data: roleData, error: roleError } =
-    await adminSupabase
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", userData.user.id)
-      .maybeSingle();
-
-  if (
-    roleError ||
-    !roleData ||
-    roleData.role !== "admin"
-  ) {
-    return res.status(403).json({
-      error: "Administrator access denied."
-    });
-  }
-
+// Verify administrator access and active session.
+app.get("/api/admin/verify", requireAdmin, (req, res) => {
   res.json({
     authenticated: true,
     role: "admin",
-    email: userData.user.email
+    email: req.adminUser.email
   });
 });
-
 // Verify administrator permissions.
 app.get("/api/admin/check", requireAdmin, (req, res) => {
   res.json({
