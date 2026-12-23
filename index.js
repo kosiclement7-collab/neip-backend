@@ -146,65 +146,54 @@ function hashAdminToken(token) {
 }
 // Administrator authorization.
 async function requireAdmin(req, res, next) {
-  try {
-    const authorization = req.headers.authorization || "";
+  ;
+    try {
+  const authorization =
+    req.headers.authorization || "";
 
-    const token = authorization.startsWith("Bearer ")
-      ? authorization.slice(7)
-      : null;
+  const token = authorization.startsWith("Bearer ")
+    ? authorization.slice(7)
+    : null;
 
-    if (!token) {
-      return res.status(401).json({
-        error: "Authentication required."
-      });
-    }
+  if (!token) {
+    return res.status(401).json({
+      error: "Authentication required."
+    });
+  }
 
-    const { data: userData, error: userError } =
-      await adminSupabase.auth.getUser(token);
+  const tokenHash = hashAdminToken(token);
 
-    if (userError || !userData.user) {
-      return res.status(401).json({
-        error: "Invalid or expired session."
-      });
-    }
-    const tokenHash = hashAdminToken(token);
+  const { error } = await adminSupabase
+    .from("admin_sessions")
+    .update({
+      revoked_at: new Date().toISOString()
+    })
+    .eq("token_hash", tokenHash)
+    .eq("user_id", req.adminUser.id)
+    .is("revoked_at", null);
 
-    const { data: activeSession, error: sessionError } =
-      await adminSupabase
-        .from("admin_sessions")
-        .select("id")
-        .eq("token_hash", tokenHash)
-        .eq("user_id", userData.user.id)
-        .is("revoked_at", null)
-        .gt("expires_at", new Date().toISOString())
-        .maybeSingle();
+  if (error) {
+    console.error("Admin session revocation error:", error);
 
-    if (sessionError || !activeSession) {
-      return res.status(401).json({
-        error: "Administrator session is expired or revoked."
-      });
-    }
-    const { data: roleData, error: roleError } =
-      await adminSupabase
-        .from("user_roles")
-        .select("role")
-        .eq("user_id", userData.user.id)
-        .maybeSingle();
+    return res.status(500).json({
+      error: "Could not revoke administrator session."
+    });
+  }
 
-    if (
-      roleError ||
-      !roleData ||
-      roleData.role !== "admin"
-    ) {
-      return res.status(403).json({
-        error: "Administrator access denied."
-      });
-    }
+  return res.json({
+    success: true,
+    message: "Administrator session revoked successfully."
+  });
 
-    req.adminUser = userData.user;
-    next();
+} catch (error) {
+  console.error("Admin logout exception:", error);
 
-  } catch (error) {
+  return res.status(500).json({
+    error: "Administrator logout failed."
+  });
+}
+
+  catch (error) {
     console.error("Admin authorization error:", error);
 
     return res.status(500).json({
