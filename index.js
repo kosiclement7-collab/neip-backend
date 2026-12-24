@@ -8,7 +8,11 @@ import { createClient } from "@supabase/supabase-js";
 
 const app = express();
 
-app.use(cors());
+app.use(cors({
+  origin: "https://es-d-07068167520261226-01a2934f-157a-7247-b8f3-df7ac7730016.codepen.dev",
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"]
+}));
 app.use(express.json());
 
 const supabaseUrl = process.env.SUPABASE_URL;
