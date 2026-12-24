@@ -5,6 +5,7 @@ import cors from "cors";
 import multer from "multer";
 import { parse } from "csv-parse/sync";
 import { createClient } from "@supabase/supabase-js";
+import { rateLimit } from "express-rate-limit";
 
 const app = express();
 
@@ -117,6 +118,17 @@ function hashAdminToken(token) {
     .digest("hex");
 }
 
+// Protect administrator login against brute-force attempts.
+const adminLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: {
+    error: "Too many login attempts. Please try again in 15 minutes."
+  }
+});
+
 // Save dataset upload history.
 async function saveUploadHistory({
   req,
@@ -160,7 +172,6 @@ async function saveUploadHistory({
     }
 
     return { data, error: null };
-
   } catch (error) {
     console.error("Upload history exception:", error);
     return { error };
@@ -247,7 +258,6 @@ async function requireAdmin(req, res, next) {
     req.adminSession = activeSession;
 
     return next();
-
   } catch (error) {
     console.error("Admin authorization error:", error);
 
@@ -258,110 +268,113 @@ async function requireAdmin(req, res, next) {
 }
 
 // Administrator login.
-app.post("/api/admin/login", async (req, res) => {
-  try {
-    const { email, password } = req.body || {};
+app.post(
+  "/api/admin/login",
+  adminLoginLimiter,
+  async (req, res) => {
+    try {
+      const { email, password } = req.body || {};
 
-    if (!email || !password) {
-      return res.status(400).json({
-        error: "Email and password are required."
-      });
-    }
-
-    // Authenticate with Supabase.
-    const { data, error } =
-      await supabase.auth.signInWithPassword({
-        email,
-        password
-      });
-
-    if (error || !data.user || !data.session) {
-      return res.status(401).json({
-        error: "Invalid login credentials."
-      });
-    }
-
-    // Check administrator role.
-    const { data: roleData, error: roleError } =
-      await adminSupabase
-        .from("user_roles")
-        .select("role")
-        .eq("user_id", data.user.id)
-        .maybeSingle();
-
-    if (roleError) {
-      console.error("Admin login role error:", roleError);
-
-      return res.status(500).json({
-        error: "Could not verify administrator permissions."
-      });
-    }
-
-    if (!roleData || roleData.role !== "admin") {
-      return res.status(403).json({
-        error: "Administrator access denied."
-      });
-    }
-
-    // Remove expired and previously revoked sessions.
-    const { error: cleanupError } = await adminSupabase
-      .from("admin_sessions")
-      .delete()
-      .or(
-        `expires_at.lt.${new Date().toISOString()},revoked_at.not.is.null`
-      );
-
-    if (cleanupError) {
-      console.error(
-        "Administrator session cleanup warning:",
-        cleanupError
-      );
-    }
-
-    // Register the new administrator session.
-    const tokenHash = hashAdminToken(
-      data.session.access_token
-    );
-
-    const { error: sessionError } = await adminSupabase
-      .from("admin_sessions")
-      .insert({
-        user_id: data.user.id,
-        token_hash: tokenHash,
-        expires_at: new Date(
-          data.session.expires_at * 1000
-        ).toISOString()
-      });
-
-    if (sessionError) {
-      console.error(
-        "Admin session registration error:",
-        sessionError
-      );
-
-      return res.status(500).json({
-        error: "Could not register administrator session. Please try again."
-      });
-    }
-
-    return res.json({
-      message: "Administrator login successful.",
-      access_token: data.session.access_token,
-      user: {
-        id: data.user.id,
-        email: data.user.email,
-        role: roleData.role
+      if (!email || !password) {
+        return res.status(400).json({
+          error: "Email and password are required."
+        });
       }
-    });
 
-  } catch (error) {
-    console.error("Admin login error:", error);
+      // Authenticate with Supabase.
+      const { data, error } =
+        await supabase.auth.signInWithPassword({
+          email,
+          password
+        });
 
-    return res.status(500).json({
-      error: "Administrator login failed."
-    });
+      if (error || !data.user || !data.session) {
+        return res.status(401).json({
+          error: "Invalid login credentials."
+        });
+      }
+
+      // Check administrator role.
+      const { data: roleData, error: roleError } =
+        await adminSupabase
+          .from("user_roles")
+          .select("role")
+          .eq("user_id", data.user.id)
+          .maybeSingle();
+
+      if (roleError) {
+        console.error("Admin login role error:", roleError);
+
+        return res.status(500).json({
+          error: "Could not verify administrator permissions."
+        });
+      }
+
+      if (!roleData || roleData.role !== "admin") {
+        return res.status(403).json({
+          error: "Administrator access denied."
+        });
+      }
+
+      // Remove expired and previously revoked sessions.
+      const { error: cleanupError } = await adminSupabase
+        .from("admin_sessions")
+        .delete()
+        .or(
+          `expires_at.lt.${new Date().toISOString()},revoked_at.not.is.null`
+        );
+
+      if (cleanupError) {
+        console.error(
+          "Administrator session cleanup warning:",
+          cleanupError
+        );
+      }
+
+      // Register the new administrator session.
+      const tokenHash = hashAdminToken(
+        data.session.access_token
+      );
+
+      const { error: sessionError } = await adminSupabase
+        .from("admin_sessions")
+        .insert({
+          user_id: data.user.id,
+          token_hash: tokenHash,
+          expires_at: new Date(
+            data.session.expires_at * 1000
+          ).toISOString()
+        });
+
+      if (sessionError) {
+        console.error(
+          "Admin session registration error:",
+          sessionError
+        );
+
+        return res.status(500).json({
+          error: "Could not register administrator session. Please try again."
+        });
+      }
+
+      return res.json({
+        message: "Administrator login successful.",
+        access_token: data.session.access_token,
+        user: {
+          id: data.user.id,
+          email: data.user.email,
+          role: roleData.role
+        }
+      });
+    } catch (error) {
+      console.error("Admin login error:", error);
+
+      return res.status(500).json({
+        error: "Administrator login failed."
+      });
+    }
   }
-});
+);
 
 // Secure administrator logout.
 // Revokes the server-side session.
@@ -391,7 +404,6 @@ app.post(
         success: true,
         message: "Administrator session revoked successfully."
       });
-
     } catch (error) {
       console.error("Admin logout exception:", error);
 
@@ -457,7 +469,6 @@ app.get(
         count: data.length,
         data
       });
-
     } catch (error) {
       console.error("Upload history error:", error);
 
@@ -770,7 +781,6 @@ app.get("/api/states", async (req, res) => {
       count: data.length,
       data
     });
-
   } catch (error) {
     console.error("States retrieval error:", error);
 
@@ -798,7 +808,6 @@ app.get("/api/indicators", async (req, res) => {
       count: data.length,
       data
     });
-
   } catch (error) {
     console.error("Indicators retrieval error:", error);
 
@@ -826,7 +835,6 @@ app.get("/api/projects", async (req, res) => {
       count: data.length,
       data
     });
-
   } catch (error) {
     console.error("Projects retrieval error:", error);
 
@@ -894,7 +902,6 @@ app.get("/api/summary", async (req, res) => {
       dataNotice:
         "Synthetic demonstration data, not official statistics."
     });
-
   } catch (error) {
     console.error("Dashboard summary error:", error);
 
