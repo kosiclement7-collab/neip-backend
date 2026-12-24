@@ -128,3 +128,33 @@ The frontend is currently hosted through CodePen.
 NEIP is a working prototype demonstrating an integrated energy intelligence dashboard, geographic visualisation, database connectivity, data management, and administrative security.
 
 Project classification: Demonstration prototype.
+
+## 10. Local Setup
+
+### Requirements
+- Node.js
+- npm
+- Supabase project
+
+### Backend Installation
+
+1. Clone the repository.
+2. Navigate to the backend directory.
+3. Install dependencies:
+
+```bash
+npm install
+```
+
+4. Configure the environment variables using `.env.example`.
+5. Start the backend using the configured start script:
+
+```bash
+npm start
+```
+
+### Deployment
+
+The backend is deployed on Vercel. Configure the required environment variables in Vercel before deployment.
+
+The frontend is currently hosted through CodePen.
